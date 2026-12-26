@@ -101,6 +101,25 @@ async function holdVault(vaultFixture: { root: string; cleanups: (() => Promise<
   return { child, stop };
 }
 
+test("security-regression: a compiled host never receives a vault job when Node is missing or untrusted", { skip: !windows }, async (t) => {
+  const { parent, vault } = await fixture(t);
+  const original = process.execPath;
+  const symlink = process.env.NVM_SYMLINK;
+  const exits = observeHelperExits(t);
+  try {
+    process.execPath = join(parent, "pi-bolt.exe");
+    process.env.NVM_SYMLINK = parent;
+    await assert.rejects(vault.read(), { code: "unavailable" });
+    await writeFile(join(parent, "node.exe"), "not an executable");
+    await assert.rejects(vault.modify(() => assert.fail("unexpected transaction")), { code: "unavailable" });
+    assert.deepEqual(exits, []);
+  } finally {
+    process.execPath = original;
+    if (symlink === undefined) delete process.env.NVM_SYMLINK;
+    else process.env.NVM_SYMLINK = symlink;
+  }
+});
+
 test("Windows protection persists a synthetic credential and recovers it without plaintext on disk", { skip: !windows }, async (t) => {
   const { root, vault, path } = await fixture(t);
   assert.deepEqual(await vault.read(), []);

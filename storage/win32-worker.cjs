@@ -21,6 +21,13 @@ process.stdin.on("end", () => terminate());
 process.stdin.on("error", () => terminate());
 process.stdout.on("error", () => terminate());
 
+if (process.argv[2] === "--handshake") {
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (process.platform !== "win32" || process.arch !== "x64" || process.versions.bun
+    || !(major > 24 || (major === 24 && minor >= 9))) terminate();
+  else process.stdout.write('{"type":"compatible"}\n');
+}
+
 function finish(message) {
   if (phase === "done") return;
   phase = "done";

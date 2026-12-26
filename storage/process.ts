@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { storageRuntime } from "./runtime.ts";
 import { accountsFrom } from "./accounts.ts";
 import type { StoredAccount } from "./accounts.ts";
 import { AccountError, cancellationError, checkCancellation, isCancellation, StorageError } from "./errors.ts";
@@ -14,16 +15,19 @@ type Change = (current: StoredAccount[]) => StoredAccount[] | Promise<StoredAcco
 
 export function runStorage(job: VaultJob, change?: Change, signal?: AbortSignal): Promise<StoredAccount[]>;
 export function runStorage(job: NativeJob, change?: undefined, signal?: AbortSignal): Promise<string | null>;
-export function runStorage(job: StorageJob, change?: Change, signal?: AbortSignal): Promise<StoredAccount[] | string | null> {
-  try { checkCancellation(signal); } catch (error) { return Promise.reject(error); }
+export async function runStorage(job: StorageJob, change?: Change, signal?: AbortSignal): Promise<StoredAccount[] | string | null> {
+  const runtime = await storageRuntime(signal);
+  checkCancellation(signal);
+  const worker = fileURLToPath(new URL("./win32-worker.cjs", import.meta.url));
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [fileURLToPath(new URL("./win32-worker.cjs", import.meta.url))], {
+    const child = spawn(runtime, [worker, "--handshake"], {
+      cwd: dirname(worker),
       windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
-      env: { PATH: dirname(process.execPath), SystemRoot: process.env.SystemRoot ?? "C:\\Windows" },
+      env: { PATH: dirname(runtime), SystemRoot: process.env.SystemRoot ?? "C:\\Windows" },
     });
     const closed = new Promise<void>((finish) => child.once("close", () => finish()));
-    let phase: "starting" | "changing" | "committing" | "result" = "starting";
+    let phase: "launching" | "starting" | "changing" | "committing" | "result" = "launching";
     let settled = false;
     let input = "";
     let bytes = 0;
@@ -63,7 +67,11 @@ export function runStorage(job: StorageJob, change?: Change, signal?: AbortSigna
     function receive(value: unknown) {
       if (!value || typeof value !== "object" || !("type" in value)) throw new StorageError("unavailable");
       const reply = value as Record<string, unknown>;
-      if (reply.type === "ready" && job.kind === "modify" && phase === "starting" && change) {
+      if (phase === "launching") {
+        if (reply.type !== "compatible") throw new StorageError("unavailable");
+        phase = "starting";
+        child.stdin.write(encoded);
+      } else if (reply.type === "ready" && job.kind === "modify" && phase === "starting" && change) {
         const current = accountsFrom(reply.data);
         phase = "changing";
         Promise.resolve().then(() => change(current)).then((next) => {
@@ -118,6 +126,5 @@ export function runStorage(job: StorageJob, change?: Change, signal?: AbortSigna
     });
     const encoded = JSON.stringify(job) + "\n";
     if (Buffer.byteLength(encoded) > 65536) { fail(new StorageError("unavailable")); return; }
-    child.stdin.write(encoded);
   });
 }
