@@ -2,6 +2,7 @@
 
 | Line | Support |
 | --- | --- |
+| 0.2.x | Windows x64, Node.js 24.9.0 or later |
 | 0.1.x | Windows x64, Pi 1.1.0, Node 24.9.0 |
 | main | Development; may differ from the latest release |
 
@@ -15,4 +16,6 @@ Reports are assessed privately; additional sanitized details may be requested an
 
 ## Limits
 
-Credential protection and quota handling are tested with synthetic data and two real accounts of the author, not audited by a third party. The helper process isolates native crashes; it is not a sandbox against malicious native code. Only Windows x64 is supported. Provider account policies and service availability remain outside this project's control. Do not send real credentials to demonstrate a documentation issue.
+Pi-Bolt uses Windows PowerShell to check the external Node.js executable's installation location and OpenJS Foundation signature. Managed requests stay blocked if the extension cannot access protected storage. The helper isolates native crashes. It is not a sandbox against malicious native code.
+
+Earlier checks used two real accounts. The new quota switch was tested with simulated HTTP responses, not live quota exhaustion. Only Windows x64 is supported. Provider account policies and service availability remain outside this project's control. Do not send real credentials to demonstrate a documentation issue.

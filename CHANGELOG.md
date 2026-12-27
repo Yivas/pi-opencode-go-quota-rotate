@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Run the protected storage helper with Node.js instead of launching another Pi-Bolt instance on Windows x64
+- Activate rotation with the built-in catalog when an offline refresh publishes nothing and no cache exists
+- Retry a replayable request once with another eligible account when Go returns HTTP 429 with `GoUsageLimitError`
+
 ## 0.2.3 - 2026-10-29
 
 - When a failed request blocks Pi's automatic retry, the error now shows the HTTP status, kind of failure and provider's requested wait when available (for example, "429 capacity, retry after 33 s"), or says the cause is unknown or the request was cancelled. The retry stays blocked to protect your quota. Keys, headers, response bodies and account identifiers are not included.
