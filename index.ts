@@ -60,9 +60,11 @@ async function neutralGo(): Promise<Provider & { refreshModels: NonNullable<Prov
 async function refreshCatalog(state: CatalogState, context: RefreshModelsContext): Promise<void> {
   // Keep the host's original source (including its catalog destination), but
   // reconstruct raw metadata separately so models.json cannot become its base.
+  let attempted = false;
   await state.source({
     ...context,
     publish: async (publication) => {
+      attempted = true;
       if (context.signal.aborted) return false;
       const candidate = await neutralGo();
       const stored = publication.persist === undefined
@@ -88,6 +90,21 @@ async function refreshCatalog(state: CatalogState, context: RefreshModelsContext
           state.preparing = undefined;
         },
       });
+    },
+  });
+
+  // Pi 1.11 can finish an offline refresh without publishing its built-ins.
+  // Only bootstrap an empty catalog. The host still decides whether to apply it.
+  if (context.allowNetwork !== false || context.stored !== undefined) return;
+  const pending = () => !attempted && !context.signal.aborted && !state.raw;
+  if (!pending()) return;
+  const builtins = await neutralGo();
+  if (!pending() || !builtins.getModels().some((model) => model.provider === providerId)) return;
+  await context.publish({
+    update: () => {
+      if (!pending()) return;
+      state.raw = builtins;
+      state.preparing = undefined;
     },
   });
 }

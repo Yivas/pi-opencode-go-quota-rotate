@@ -116,6 +116,7 @@ async function host(t: TestContext) {
       await writeFile(modelsPath, JSON.stringify(configuration));
       await registry.refresh({ providers: ["opencode-go"], allowNetwork: false });
     },
+    setCatalog(value: ModelsStoreEntry | undefined) { entry = value; },
     hold() { held = new Promise<void>((resolve) => { release = resolve; }); },
     release() { held = undefined; release(); },
     breakCatalog(value: boolean) { broken = value; },
@@ -146,6 +147,28 @@ test("Pi's public loader accepts the extension entry", async (t) => {
   );
   assert.deepEqual(loaded.errors, []);
   assert.equal(loaded.extensions.length, 1);
+});
+
+test("an offline source without a publication boots managed Go and accepts a later stored catalog", async (t) => {
+  const app = await host(t);
+  app.setCatalog(undefined);
+  const source = app.registry.getProvider("opencode-go");
+  assert.ok(source?.refreshModels);
+  const refresh = source.refreshModels.bind(source);
+  source.refreshModels = async (context) => {
+    if (context.stored) await refresh(context);
+  };
+  await app.start();
+  assert.ok(app.registry.getRegisteredNativeProvider("opencode-go"));
+  assert.equal(app.registry.find("opencode-go", app.remote.id), undefined);
+  const model = goModels(app.registry)[0];
+  assert.ok(model);
+  const denied = await app.runtime.completeSimple(model, { messages: [] }, { apiKey: "synthetic-explicit-key" });
+  assert.match(denied.errorMessage ?? "", /No enabled Go account/);
+  assert.equal(http.mock.calls.length, 0);
+  app.setCatalog({ models: [app.remote], lastModified: Date.UTC(2099, 0, 1), checkedAt: Date.now() });
+  await app.registry.refresh({ providers: ["opencode-go"], allowNetwork: false });
+  assert.ok(app.registry.find("opencode-go", app.remote.id));
 });
 
 test("preparation preserves the current catalog until raw publication is accepted", async (t) => {
@@ -259,6 +282,28 @@ test("another extension's native provider is not replaced", async (t) => {
 
 const windows = process.platform === "win32" && process.arch === "x64";
 const secret = "synthetic-account-key-0001";
+
+test("security-regression: a managed request cannot send when the storage runtime disappears", { skip: !windows }, async (t) => {
+  const app = await host(t);
+  await app.start();
+  await app.addAccount("Work", secret);
+  const model = goModels(app.registry)[0];
+  assert.ok(model);
+  const original = process.execPath;
+  const previous = process.env.NVM_SYMLINK;
+  try {
+    process.execPath = join(app.agentDirectory, "pi-bolt.exe");
+    process.env.NVM_SYMLINK = app.agentDirectory;
+    const result = await app.runtime.completeSimple(model, { messages: [] }, { apiKey: secret });
+    assert.match(result.errorMessage ?? "", /Protected storage is unavailable/);
+    assert.equal(JSON.stringify(result).includes(secret), false);
+    assert.equal(http.mock.calls.length, 0);
+  } finally {
+    process.execPath = original;
+    if (previous === undefined) delete process.env.NVM_SYMLINK;
+    else process.env.NVM_SYMLINK = previous;
+  }
+});
 
 test("the account panel adds a key with hidden input and keeps it only in the vault", { skip: !windows }, async (t) => {
   const app = await host(t);
