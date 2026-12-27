@@ -396,6 +396,32 @@ test("managed requests on all three Go APIs are signed per request with the stor
   }
 });
 
+for (const api of ["anthropic-messages", "openai-completions", "openai-responses"]) {
+  test(`Go quota exhaustion switches keys before the host retries on ${api}`, { skip: !windows }, async (t) => {
+    const isolated = await host(t);
+    await isolated.start();
+    await isolated.addAccount("First", secret);
+    await isolated.addAccount("Second", "synthetic-account-key-0002");
+    const model = goModels(isolated.registry).find(entry => entry.api === api);
+    assert.ok(model);
+    const sends: string[] = [];
+    const stub = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/usage")) return okUsage(input);
+      const headers = new Headers(init?.headers);
+      const key = headers.get("x-api-key");
+      assert.ok(key);
+      assert.equal(headers.get("authorization"), `Bearer ${key}`);
+      sends.push(key);
+      return Response.json({ type: "GoUsageLimitError" }, { status: 429, headers: { "retry-after": "14466" } });
+    }) as typeof fetch;
+    await isolated.runtime.completeSimple(model, { messages: [] }, { fetch: stub });
+    assert.deepEqual(sends.sort(), [secret, "synthetic-account-key-0002"], api);
+    const retry = await isolated.runtime.completeSimple(model, { messages: [] }, { fetch: stub });
+    assert.match(retry.errorMessage ?? "", /429 quota, retry after 14466 s/);
+    assert.equal(sends.length, 2);
+  });
+}
+
 test("host retries preserve only the original safe cause, and new input clears it", { skip: !windows }, async (t) => {
   const app = await host(t);
   await app.start();

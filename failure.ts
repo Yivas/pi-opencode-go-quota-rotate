@@ -32,7 +32,8 @@ export function normalizeFailure(error: unknown, transport?: FailureCause, cance
   const retryAfterSeconds = transport?.retryAfterSeconds ?? retrySeconds(retryAfter) ?? retrySeconds(record?.retryAfter)
     ?? retrySeconds(/\b(?:retry\s+)?after\s+(\d{1,5})\s*(?:s\b|seconds?\b)/i.exec(text)?.[1]);
   let category: FailureCategory = "unknown";
-  if (/\bttft_admission_refused\b|\bat capacity\b|\bcapacity\b/i.test(text)) category = "capacity";
+  if (transport?.category === "quota") category = "quota";
+  else if (/\bttft_admission_refused\b|\bat capacity\b|\bcapacity\b/i.test(text)) category = "capacity";
   else if (/\bquota\b|\binsufficient_quota\b/i.test(text)) category = "quota";
   else if (/\brate[ _-]limit(?:ed|ing|_exceeded)?\b|\btoo many requests\b/i.test(text)) category = "rate limit";
   else if (status === 401 || status === 403) category = "auth";

@@ -63,6 +63,159 @@ test("a 429 is rotated once, only after quota confirms exhaustion", async () => 
   assert.deepEqual(sends.map((call) => call.key), ["synthetic-key-aaaaaaaa-1", "synthetic-key-bbbbbbbb-2"]);
 });
 
+const goLimitBody = JSON.stringify({ type: "GoUsageLimitError", message: "OpenCode Go usage limit reached (5-hour)" });
+const limit = () => new Response(goLimitBody, { status: 429, headers: { "retry-after": "14466" } });
+
+test("GoUsageLimitError switches within the same request despite a fresh usage cache", async () => {
+  let now = 1000;
+  const { calls, fetchStub } = server({
+    [accounts[0].apiKey]: (url) => url.endsWith("/usage") ? new Response(usage(5)) : limit(),
+    [accounts[1].apiKey]: (url) => url.endsWith("/usage") ? new Response(usage(30)) : new Response("continued"),
+  });
+  const transport = new ManagedTransport({ accounts: async () => accounts, now: () => now });
+  const signal = new AbortController().signal;
+  const first = await transport.select(accounts, fetchStub, signal);
+  assert.equal(first, accounts[0]);
+  const signed = transport.signedFetch(accounts, first, fetchStub, signal);
+  const response = await signed("https://example.test/chat", { method: "POST", body: "{}" });
+  assert.equal(await response.text(), "continued");
+  assert.deepEqual(calls.map(c => c.key), [...accounts, ...accounts].map(a => a.apiKey));
+  assert.equal(await transport.select(accounts, fetchStub, signal), accounts[1]);
+  now += 14465999;
+  assert.equal(await transport.select([accounts[0]], fetchStub, signal), undefined);
+  assert.equal(calls.length, 4);
+  now++;
+  assert.equal(await transport.select([accounts[0]], fetchStub, signal), accounts[0]);
+  assert.equal(calls.length, 5);
+});
+
+test("R429-01: an expired usage window cannot rehabilitate a limited active account", async () => {
+  let now = 1000;
+  let reading = usage(5);
+  const pool = [accounts[0]];
+  const { fetchStub } = server({ [pool[0].apiKey]: (url) => url.endsWith("/usage") ? new Response(reading) : limit() });
+  const transport = new ManagedTransport({ accounts: async () => pool, now: () => now });
+  const signal = new AbortController().signal;
+  const first = await transport.select(pool, fetchStub, signal);
+  assert.ok(first);
+  await transport.signedFetch(pool, first, fetchStub, signal)("https://example.test/chat");
+  now += 14_466_000;
+  reading = usage(5).replace(reset, new Date(now - 1).toISOString());
+  assert.equal(await transport.select(pool, fetchStub, signal), undefined);
+  assert.equal((await transport.status(pool, fetchStub, signal))[0].excluded, true);
+  now += 60_000;
+  reading = usage(100);
+  assert.equal(await transport.select(pool, fetchStub, signal), undefined);
+  now += 60_000;
+  reading = usage(5);
+  assert.equal(await transport.select(pool, fetchStub, signal), first);
+});
+
+test("R429-02: concurrent usage 401 and chat 429 both stick in either order (security-regression)", async () => {
+  for (const usageFirst of [false, true]) {
+    let now = 1000;
+    const pool = [accounts[0]];
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const fetchStub: typeof fetch = async (input) => {
+      const isUsage = String(input).endsWith("/usage");
+      if (isUsage !== usageFirst) await wait;
+      return isUsage ? new Response(null, { status: 401 }) : limit();
+    };
+    const transport = new ManagedTransport({ accounts: async () => pool, now: () => now });
+    const signal = new AbortController().signal;
+    const status = transport.status(pool, fetchStub, signal);
+    const chat = transport.signedFetch(pool, pool[0], fetchStub, signal)("https://example.test/chat");
+    await (usageFirst ? status : chat);
+    release();
+    await Promise.all([status, chat]);
+    const [state] = await transport.status(pool, fetchStub, signal);
+    assert.equal(state.rejected, true);
+    assert.equal(state.excluded, true);
+    now += 14_466_000;
+    assert.equal(await transport.select(pool, async () => new Response(usage(5)), signal), undefined);
+  }
+});
+
+test("R429-03: a network error on the alternate does not inherit the first quota failure", async () => {
+  let category: string | undefined;
+  const { fetchStub } = server({
+    [accounts[0].apiKey]: (url) => url.endsWith("/usage") ? new Response(usage(5)) : limit(),
+    [accounts[1].apiKey]: (url) => {
+      if (url.endsWith("/usage")) return new Response(usage(30));
+      assert.equal(category, undefined);
+      throw new TypeError("network failure");
+    },
+  });
+  const transport = new ManagedTransport({ accounts: async () => accounts, now: () => 1000 });
+  const signal = new AbortController().signal;
+  const signed = transport.signedFetch(accounts, accounts[0], fetchStub, signal, undefined, cause => { category = cause?.category; });
+  await assert.rejects(signed("https://example.test/chat"), /network failure/);
+  assert.equal(category, undefined);
+});
+
+test("R429-04: an SDK retry cannot resend a blocked key without an alternate (security-regression)", async () => {
+  const pool = [accounts[0]];
+  const { calls, fetchStub } = server({ [pool[0].apiKey]: limit });
+  const transport = new ManagedTransport({ accounts: async () => pool, now: () => 1000 });
+  let taken = 0;
+  let category: string | undefined;
+  const signed = transport.signedFetch(pool, pool[0], fetchStub, new AbortController().signal,
+    () => { taken++; }, cause => { category = cause?.category; });
+  const response = await signed("https://example.test/chat");
+  await assert.rejects(signed("https://example.test/chat"), /attempt limit/);
+  assert.equal(response.status, 429);
+  assert.equal(await response.text(), goLimitBody);
+  assert.equal(category, "quota");
+  assert.equal(taken, 1);
+  assert.equal(calls.length, 1);
+});
+
+test("R429-05: malformed UTF-8 in the message neither rotates nor excludes (security-regression)", async () => {
+  const body = new TextEncoder().encode(goLimitBody);
+  body[goLimitBody.indexOf("OpenCode")] = 0xff;
+  const { calls, fetchStub } = server({
+    [accounts[0].apiKey]: (url) => url.endsWith("/usage") ? new Response(usage(5)) : new Response(body, { status: 429 }),
+    [accounts[1].apiKey]: () => new Response(usage(30)),
+  });
+  const transport = new ManagedTransport({ accounts: async () => accounts, now: () => 1000 });
+  const signal = new AbortController().signal;
+  const first = await transport.select(accounts, fetchStub, signal);
+  assert.ok(first);
+  const response = await transport.signedFetch(accounts, first, fetchStub, signal)("https://example.test/chat");
+  assert.equal(response.status, 429);
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), body);
+  assert.equal((await transport.status(accounts, fetchStub, signal))[0].excluded, false);
+  assert.equal(calls.length, 3);
+});
+
+test("two exhausted accounts stop after two sends and preserve the last response", async () => {
+  const handler = (url: string) => url.endsWith("/usage") ? new Response(usage(5)) : limit();
+  const { calls, fetchStub } = server({ [accounts[0].apiKey]: handler, [accounts[1].apiKey]: handler });
+  const transport = new ManagedTransport({ accounts: async () => accounts, now: () => 1000 });
+  const signal = new AbortController().signal;
+  const first = await transport.select(accounts, fetchStub, signal);
+  assert.ok(first);
+  const response = await transport.signedFetch(accounts, first, fetchStub, signal)("https://example.test/chat");
+  assert.equal(await response.text(), goLimitBody);
+  assert.equal(await transport.select(accounts, fetchStub, signal), undefined);
+  assert.equal(calls.length, 4);
+});
+
+test("a 429 message alone, invalid JSON or an oversized response cannot trigger the immediate switch", async () => {
+  for (const body of [JSON.stringify({ message: "GoUsageLimitError" }), "{", " ".repeat(8192) + goLimitBody]) {
+    const handler = (url: string) => url.endsWith("/usage") ? new Response(usage(5)) : new Response(body, { status: 429 });
+    const { calls, fetchStub } = server({ [accounts[0].apiKey]: handler, [accounts[1].apiKey]: handler });
+    const transport = new ManagedTransport({ accounts: async () => accounts, now: () => 1000 });
+    const signal = new AbortController().signal;
+    const first = await transport.select(accounts, fetchStub, signal);
+    assert.ok(first);
+    const response = await transport.signedFetch(accounts, first, fetchStub, signal)("https://example.test/chat");
+    assert.equal(await response.text(), body);
+    assert.equal(calls.length, 3);
+  }
+});
+
 test("an unconfirmed 429 returns the original response without rotating", async () => {
   const { calls, fetchStub } = server({
     "synthetic-key-aaaaaaaa-1": (url) => url.endsWith("/usage") ? new Response(usage(30)) : new Response("slow down", { status: 429 }),

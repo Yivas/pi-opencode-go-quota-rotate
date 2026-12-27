@@ -9,7 +9,44 @@ import type { FailureCause } from "./failure.ts";
 export const queryIntervalMs = 60_000;
 const selectionDeadlineMs = 10_000;
 
+// Inspect a bounded copy only. Waiting for cancellation of one tee branch can
+// deadlock while the SDK still owns the other branch.
+async function goLimit(response: Response, signal: AbortSignal): Promise<boolean> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const stop = () => { void reader?.cancel().catch(() => {}); };
+  try {
+    reader = response.clone().body?.getReader();
+    if (!reader || deadline.aborted) return false;
+    deadline.addEventListener("abort", stop, { once: true });
+    const bytes = Buffer.alloc(8192);
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (deadline.aborted) return false;
+      if (done) break;
+      if (size + value.length > bytes.length) return false;
+      bytes.set(value, size);
+      size += value.length;
+    }
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, size));
+    return JSON.parse(text)?.type === "GoUsageLimitError";
+  } catch {
+    return false;
+  } finally {
+    deadline.removeEventListener("abort", stop);
+    stop();
+  }
+}
+
+function retryAt(response: Response, now: number): number {
+  const header = response.headers.get("retry-after") ?? "";
+  const delay = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now;
+  return now + (Number.isFinite(delay) && delay > 0 ? Math.min(delay, 31 * 86400_000) : queryIntervalMs);
+}
+
 interface Entry {
+  blockedUntil?: number;
   observation?: QuotaObservation;
   excluded: boolean;
   rejected: boolean;
@@ -43,7 +80,7 @@ export interface AccountStatus {
  * Bumped whenever ManagedTransport's methods change. The instance outlives a
  * /reload, so a session upgraded in place must not reuse an older object.
  */
-export const transportRevision = 3;
+export const transportRevision = 5;
 
 export class ManagedTransport {
   readonly revision = transportRevision;
@@ -64,17 +101,19 @@ export class ManagedTransport {
     const entry = this.#entry(account.id);
     if (entry.inflight) return entry.inflight;
     const now = this.#deps.now();
+    if (entry.blockedUntil !== undefined && now < entry.blockedUntil) return Promise.resolve();
     // A backwards clock jump is treated as a fresh interval, not as a permanent block.
     if (now >= entry.lastQuery && now - entry.lastQuery < queryIntervalMs) return Promise.resolve();
     entry.lastQuery = now;
     const query = queryQuota(account.apiKey, { fetch: base, signal, now: () => this.#deps.now() }).then((result) => {
-      if (result.kind === "ok") {
-        entry.observation = result.observation;
-        // Passing a reset does not clear an exclusion; a reliable recovery does.
-        entry.excluded = isExhausted(result.observation);
-      } else if (result.kind === "unauthorized") entry.rejected = true;
-      // A usage 200 must not reopen a key the chat endpoint rejected with 401.
-      if (result.kind === "ok" && entry.rejected) entry.excluded = true;
+      // A concurrent chat limit invalidates usage readings, never a key rejection.
+      if (result.kind === "unauthorized") entry.rejected = true;
+      if (result.kind !== "ok" || (entry.blockedUntil !== undefined && now < entry.blockedUntil)) return;
+      // Passing a reset does not clear an exclusion; a reliable recovery does.
+      if (entry.excluded && !isFresh(result.observation, this.#deps.now())) return;
+      entry.blockedUntil = undefined;
+      entry.observation = result.observation;
+      entry.excluded = entry.rejected || isExhausted(result.observation);
     }).finally(() => { entry.inflight = undefined; });
     entry.inflight = query;
     return query;
@@ -98,7 +137,7 @@ export class ManagedTransport {
     return pool.find((entry) => entry.id === id);
   }
 
-  /** The 429 is confirmed only when a fresh usage reading shows the account exhausted. */
+  /** An ambiguous 429 still needs a new usage reading. */
   async confirmExhausted(account: StoredAccount, base: FetchLike, signal: AbortSignal): Promise<boolean> {
     const entry = this.#entry(account.id);
     const before = entry.observation;
@@ -141,9 +180,11 @@ export class ManagedTransport {
    * confirmed exhaustion, one alternate). SDK retries pass through here too.
    */
   signedFetch(accounts: StoredAccount[], first: StoredAccount, base: FetchLike, signal: AbortSignal, take: () => void = () => {}, report: (cause: FailureCause | undefined) => void = () => {}): FetchLike {
-    let current = first;
     let sends = 0;
     return async (input, init) => {
+      const initial = this.#entry(first.id);
+      if (sends > 0 && (initial.excluded || initial.rejected)) throw new Error(messages.attemptLimit);
+      let current = first;
       for (;;) {
         sends++;
         if (sends > 2) throw new Error(messages.attemptLimit);
@@ -151,16 +192,30 @@ export class ManagedTransport {
         const headers = new Headers(init?.headers);
         headers.set("authorization", `Bearer ${current.apiKey}`);
         headers.set("x-api-key", current.apiKey);
+        // A send that fails before receiving headers has no previous HTTP cause.
+        if (sends > 1) report(undefined);
         // Never follow a redirect with the key attached, whichever header the SDK reads.
         const response = await base(input, { ...init, headers, redirect: "error" });
         report(response.status >= 400 ? normalizeFailure({ status: response.status, headers: response.headers }) : undefined);
         if (response.status === 401) { this.reject(current); return response; }
-        if (response.status !== 429 || sends > 1) return response;
-        if (!(await this.confirmExhausted(current, base, signal))) return response;
+        if (response.status !== 429) return response;
+        const limited = await goLimit(response, signal);
+        if (limited) {
+          const entry = this.#entry(current.id);
+          entry.blockedUntil = Math.max(entry.blockedUntil ?? 0, retryAt(response, this.#deps.now()));
+          entry.excluded = true;
+          entry.observation = undefined;
+          report({ ...normalizeFailure(response), category: "quota" });
+        }
+        if (sends > 1 || signal.aborted || init?.signal?.aborted) return response;
+        if ((input instanceof Request && input.body) || (init?.body != null && typeof init.body !== "string"
+          && !(init.body instanceof URLSearchParams) && !(init.body instanceof Blob)
+          && !(init.body instanceof ArrayBuffer) && !ArrayBuffer.isView(init.body))) return response;
+        if (!limited && !(await this.confirmExhausted(current, base, signal))) return response;
         const alternate = await this.select(accounts, base, signal, current.id);
-        if (!alternate) return response;
-        // The first response is abandoned unread; none of its content reached the host.
-        await response.body?.cancel().catch(() => {});
+        if (!alternate || signal.aborted || init?.signal?.aborted
+          || !isFresh(this.#entry(alternate.id).observation, this.#deps.now())) return response;
+        void response.body?.cancel().catch(() => {});
         current = alternate;
       }
     };
