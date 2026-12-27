@@ -7,11 +7,11 @@ Switch OpenCode Go accounts when one runs out of quota in Pi or Pi-Bolt on Windo
 ## What it does
 
 - Keeps the Go catalog and `models.json` customizations across reloads. If an offline start has no cached catalog and the provider publishes nothing, rotation starts with the built-in models.
-- Protects keys with Windows DPAPI, AES-256-GCM and current-user-only permissions. `/go-accounts` shows the active account, remaining quota and reset times. You can add, disable or remove accounts.
-- Before a request it reads each account's usage from `https://opencode.ai/zen/go/v1/usage` (at most one query per account per minute, 5 s timeout), keeps your current account while it is usable, and otherwise picks the one with the most room in its tightest window. Ties go to the nearest reset, then a stable ID. Quota windows are never added together, and accounts of one workspace do not multiply quota.
-- If Go returns HTTP 429 with `type: "GoUsageLimitError"`, the extension retries the same request once with another enabled account that has quota available. It does not wait for the next usage check. The exhausted account stays out of rotation until the retry delay expires and a fresh usage check shows available quota. Other 429 responses still require a new usage reading that confirms exhaustion.
-- If there is no eligible alternative or the request body cannot be replayed, you get the original response. SDK retries are off. A request makes at most two sends.
-- After a failed step, Pi may display several retry messages. The extension blocks those sends until you enter a new message. Compaction and branch summaries have separate budgets.
+- Protects keys with Windows DPAPI, AES-256-GCM and current-user-only permissions. `/go-accounts` shows the active account, remaining quota and reset times, and lets you add, disable or remove accounts.
+- Before a request, it reads usage from `https://opencode.ai/zen/go/v1/usage` (at most once per account per minute, 5 s timeout), keeps the current account while usable, and otherwise picks the one with the most room in its tightest window (ties: nearest reset, then stable ID). Quota windows are never added together.
+- On HTTP 429 with top-level `GoUsageLimitError` (valid UTF-8 JSON, up to 8192 bytes, read within 1 second), it retries once with another enabled account that has quota without waiting for a usage check. The exhausted account stays out of rotation until its retry delay expires and fresh usage shows available quota. Unclassified 429 responses still require usage confirmation.
+- If no eligible alternative exists or the request body cannot be replayed, you get the original response. SDK retries are off, and a request makes at most two sends.
+- After a failed step, Pi may display retry messages. The extension blocks those sends until you enter a new message. Compaction and branch summaries have separate budgets.
 
 ## Limits you should know
 
@@ -25,7 +25,9 @@ Switch OpenCode Go accounts when one runs out of quota in Pi or Pi-Bolt on Windo
 
 ## Install
 
-Use Windows x64 and Node.js 24.9.0 or later. Pi-Bolt needs a separate Node.js installation. The extension checks `NVM_SYMLINK` first. If that variable is unset, it looks in `Program Files\nodejs`. Windows PowerShell checks the installation location and the OpenJS Foundation signature before the helper receives a storage request.
+Use Windows x64 and Node.js 24.9.0 or later. Pi-Bolt needs a separate Node.js installation and Windows installed at `C:\Windows`. If `SystemRoot` is missing or points elsewhere, or the Windows PowerShell executable under `C:\Windows\System32` resolves elsewhere, Pi-Bolt cannot use protected storage and managed requests are blocked.
+
+For Pi-Bolt, the extension checks `NVM_SYMLINK` first. If that variable is unset, it looks in `Program Files\nodejs`. Windows PowerShell checks the installation location and the OpenJS Foundation signature before the helper receives a storage request.
 
 ```text
 pi install npm:pi-opencode-go-quota-rotate

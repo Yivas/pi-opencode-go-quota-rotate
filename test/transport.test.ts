@@ -48,16 +48,16 @@ test("selection keeps the active account, then the most capacity, with stable ti
 test("a 429 is rotated once, only after quota confirms exhaustion", async () => {
   let clock = 1_000_000;
   const { calls, fetchStub } = server({
-    "synthetic-key-aaaaaaaa-1": (url) => url.endsWith("/usage") ? new Response(usage(100, "rate-limited")) : new Response("limit", { status: 429 }),
+    "synthetic-key-aaaaaaaa-1": (url) => url.endsWith("/usage") ? new Response(clock === 1_000_000 ? usage(5) : usage(100, "rate-limited")) : new Response("limit", { status: 429 }),
     "synthetic-key-bbbbbbbb-2": (url) => url.endsWith("/usage") ? new Response(usage(10)) : new Response("ok", { status: 200 }),
   });
   const transport = new ManagedTransport({ accounts: async () => accounts, now: () => clock });
   const signal = new AbortController().signal;
   const first = await transport.select(accounts, fetchStub, signal);
-  const signed = transport.signedFetch(accounts, accounts[0] as StoredAccount, fetchStub, signal);
+  assert.equal(first, accounts[0]);
+  const signed = transport.signedFetch(accounts, first, fetchStub, signal);
   clock += 61_000;
   const response = await signed("https://example.test/chat", { method: "POST", body: "{}" });
-  assert.ok(first);
   assert.equal(await response.text(), "ok");
   const sends = calls.filter((call) => !call.url.endsWith("/usage"));
   assert.deepEqual(sends.map((call) => call.key), ["synthetic-key-aaaaaaaa-1", "synthetic-key-bbbbbbbb-2"]);
@@ -87,6 +87,79 @@ test("GoUsageLimitError switches within the same request despite a fresh usage c
   now++;
   assert.equal(await transport.select([accounts[0]], fetchStub, signal), accounts[0]);
   assert.equal(calls.length, 5);
+});
+
+test("GO-01 security-regression: a pending first send cannot reuse a newly excluded account", async () => {
+  const pool = [accounts[0]];
+  const { calls, fetchStub } = server({ [pool[0].apiKey]: url => url.endsWith("/usage") ? new Response(usage(5)) : limit() });
+  const transport = new ManagedTransport({ accounts: async () => pool, now: () => 1000 });
+  const signal = new AbortController().signal;
+  const first = await transport.select(pool, fetchStub, signal);
+  const pending = await transport.select(pool, fetchStub, signal);
+  assert.ok(first);
+  assert.equal(pending, first);
+  let taken = 0;
+  const delayed = transport.signedFetch(pool, pending, fetchStub, signal, () => { taken++; });
+  const response = await transport.signedFetch(pool, first, fetchStub, signal)("https://example.test/chat");
+  assert.equal(response.status, 429);
+  await assert.rejects(delayed("https://example.test/chat"), /No Go account is currently usable/);
+  assert.equal(taken, 0);
+  assert.equal(calls.length, 2);
+});
+
+test("GO-01 security-regression: a rejected alternate costs no send and preserves the original 429", async () => {
+  const original = limit();
+  const { calls, fetchStub } = server({
+    [accounts[0].apiKey]: url => url.endsWith("/usage") ? new Response(usage(5)) : original,
+    [accounts[1].apiKey]: url => url.endsWith("/usage") ? new Response(usage(30)) : new Response("unexpected"),
+  });
+  const transport = new ManagedTransport({ accounts: async () => accounts, now: () => 1000 });
+  const signal = new AbortController().signal;
+  const first = await transport.select(accounts, fetchStub, signal);
+  assert.equal(first, accounts[0]);
+  const select = transport.select.bind(transport);
+  transport.select = async (...args) => {
+    const alternate = await select(...args);
+    assert.equal(alternate, accounts[1]);
+    transport.reject(alternate);
+    return alternate;
+  };
+  let taken = 0;
+  const signed = transport.signedFetch(accounts, first, fetchStub, signal, () => { taken++; });
+  const response = await signed("https://example.test/chat");
+  assert.equal((await transport.status(accounts, fetchStub, signal))[1].rejected, true);
+  assert.equal(response, original);
+  assert.equal(await response.text(), goLimitBody);
+  assert.equal(taken, 1);
+  assert.equal(calls.length, 3);
+});
+
+test("GO-02: a 40-day Retry-After needs a fresh favorable reading after the entire wait", async () => {
+  const day = 86400_000;
+  const pool = [accounts[0]];
+  for (const delay of ["3456000", new Date(40 * day).toUTCString()]) {
+    let now = 0;
+    let reading = usage(5);
+    const { calls, fetchStub } = server({ [pool[0].apiKey]: url => url.endsWith("/usage") ? new Response(reading)
+      : new Response(goLimitBody, { status: 429, headers: { "retry-after": delay } }) });
+    const transport = new ManagedTransport({ accounts: async () => pool, now: () => now });
+    const signal = new AbortController().signal;
+    const first = await transport.select(pool, fetchStub, signal);
+    assert.ok(first);
+    await transport.signedFetch(pool, first, fetchStub, signal)("https://example.test/chat");
+    for (now of [31 * day, 40 * day - 1]) {
+      assert.equal(await transport.select(pool, fetchStub, signal), undefined);
+      assert.equal(calls.length, 2);
+    }
+    now = 40 * day;
+    reading = usage(100);
+    assert.equal(await transport.select(pool, fetchStub, signal), undefined);
+    assert.equal(calls.length, 3);
+    now += 60_000;
+    reading = usage(5);
+    assert.equal(await transport.select(pool, fetchStub, signal), first);
+    assert.equal(calls.length, 4);
+  }
 });
 
 test("R429-01: an expired usage window cannot rehabilitate a limited active account", async () => {

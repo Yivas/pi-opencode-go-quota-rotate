@@ -42,7 +42,7 @@ async function goLimit(response: Response, signal: AbortSignal): Promise<boolean
 function retryAt(response: Response, now: number): number {
   const header = response.headers.get("retry-after") ?? "";
   const delay = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now;
-  return now + (Number.isFinite(delay) && delay > 0 ? Math.min(delay, 31 * 86400_000) : queryIntervalMs);
+  return now + (Number.isFinite(delay) && delay > 0 ? delay : queryIntervalMs);
 }
 
 interface Entry {
@@ -80,7 +80,7 @@ export interface AccountStatus {
  * Bumped whenever ManagedTransport's methods change. The instance outlives a
  * /reload, so a session upgraded in place must not reuse an older object.
  */
-export const transportRevision = 5;
+export const transportRevision = 6;
 
 export class ManagedTransport {
   readonly revision = transportRevision;
@@ -182,13 +182,19 @@ export class ManagedTransport {
   signedFetch(accounts: StoredAccount[], first: StoredAccount, base: FetchLike, signal: AbortSignal, take: () => void = () => {}, report: (cause: FailureCause | undefined) => void = () => {}): FetchLike {
     let sends = 0;
     return async (input, init) => {
-      const initial = this.#entry(first.id);
-      if (sends > 0 && (initial.excluded || initial.rejected)) throw new Error(messages.attemptLimit);
       let current = first;
+      let original: Response | undefined;
       for (;;) {
+        // Another request may have invalidated either key since selection.
+        const entry = this.#entry(current.id);
+        if (entry.excluded || entry.rejected) {
+          if (original) return original;
+          throw new Error(sends ? messages.attemptLimit : messages.noUsableAccount);
+        }
         sends++;
         if (sends > 2) throw new Error(messages.attemptLimit);
         take();
+        void original?.body?.cancel().catch(() => {});
         const headers = new Headers(init?.headers);
         headers.set("authorization", `Bearer ${current.apiKey}`);
         headers.set("x-api-key", current.apiKey);
@@ -201,7 +207,6 @@ export class ManagedTransport {
         if (response.status !== 429) return response;
         const limited = await goLimit(response, signal);
         if (limited) {
-          const entry = this.#entry(current.id);
           entry.blockedUntil = Math.max(entry.blockedUntil ?? 0, retryAt(response, this.#deps.now()));
           entry.excluded = true;
           entry.observation = undefined;
@@ -215,7 +220,7 @@ export class ManagedTransport {
         const alternate = await this.select(accounts, base, signal, current.id);
         if (!alternate || signal.aborted || init?.signal?.aborted
           || !isFresh(this.#entry(alternate.id).observation, this.#deps.now())) return response;
-        void response.body?.cancel().catch(() => {});
+        original = response;
         current = alternate;
       }
     };

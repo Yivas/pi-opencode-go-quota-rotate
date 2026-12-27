@@ -6,7 +6,8 @@
 
 - Run the protected storage helper with Node.js instead of launching another Pi-Bolt instance on Windows x64
 - Activate rotation with the built-in catalog when an offline refresh publishes nothing and no cache exists
-- Retry a replayable request once with another eligible account when Go returns HTTP 429 with `GoUsageLimitError`
+- Switch accounts once on HTTP 429 with top-level `GoUsageLimitError` (valid UTF-8 JSON, 8192 bytes maximum, 1 second)
+- Keep requiring usage confirmation for 429 responses that cannot be classified
 
 ## 0.2.3 - 2026-10-29
 
