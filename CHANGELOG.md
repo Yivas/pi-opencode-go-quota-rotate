@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.4 - 2026-12-27
+
 ### Fixed
 
 - Run the protected storage helper with Node.js instead of launching another Pi-Bolt instance on Windows x64
