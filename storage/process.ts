@@ -16,15 +16,15 @@ type Change = (current: StoredAccount[]) => StoredAccount[] | Promise<StoredAcco
 export function runStorage(job: VaultJob, change?: Change, signal?: AbortSignal): Promise<StoredAccount[]>;
 export function runStorage(job: NativeJob, change?: undefined, signal?: AbortSignal): Promise<string | null>;
 export async function runStorage(job: StorageJob, change?: Change, signal?: AbortSignal): Promise<StoredAccount[] | string | null> {
-  const runtime = await storageRuntime(signal);
+  const { executable, systemRoot } = await storageRuntime(signal);
   checkCancellation(signal);
   const worker = fileURLToPath(new URL("./win32-worker.cjs", import.meta.url));
   return new Promise((resolve, reject) => {
-    const child = spawn(runtime, [worker, "--handshake"], {
+    const child = spawn(executable, [worker, "--handshake"], {
       cwd: dirname(worker),
       windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
-      env: { PATH: dirname(runtime), SystemRoot: process.env.SystemRoot ?? "C:\\Windows" },
+      env: { PATH: dirname(executable), SystemRoot: systemRoot },
     });
     const closed = new Promise<void>((finish) => child.once("close", () => finish()));
     let phase: "launching" | "starting" | "changing" | "committing" | "result" = "launching";

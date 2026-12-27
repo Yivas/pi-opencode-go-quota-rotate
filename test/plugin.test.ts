@@ -20,7 +20,7 @@ const credentials: CredentialStore = {
 
 async function host(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), "go-catalog-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
   const modelsPath = join(directory, "models.json");
   // The vault follows the host agent directory; keep every test inside its own.
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;

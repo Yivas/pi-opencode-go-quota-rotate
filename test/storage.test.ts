@@ -4,6 +4,7 @@ import type { SpawnOptions } from "node:child_process";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, readFile, writeFile, mkdir, rm, lstat, rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -100,6 +101,36 @@ async function holdVault(vaultFixture: { root: string; cleanups: (() => Promise<
   } finally { clearTimeout(timer); }
   return { child, stop };
 }
+
+test("WIN-01 security-regression: redirected SystemRoot cannot launch a verifier or storage helper", { skip: !windows }, async (t) => {
+  const { parent, vault } = await fixture(t);
+  await writeFile(join(parent, "node.exe"), "not an executable");
+  const original = process.execPath;
+  const { SystemRoot, NVM_SYMLINK } = process.env;
+  // execFile has its own promisifier, which would bypass a mock of the callback API.
+  const execFile = childProcess.execFile;
+  const verifier = t.mock.fn(async () => ({ stdout: "verified", stderr: "" }));
+  childProcess.execFile = Object.assign(() => assert.fail("unexpected verifier"), { [promisify.custom]: verifier }) as unknown as typeof execFile;
+  const helper = t.mock.method(childProcess, "spawn", () => assert.fail("unexpected helper"));
+  syncBuiltinESMExports();
+  try {
+    process.execPath = join(parent, "pi-bolt.exe");
+    process.env.NVM_SYMLINK = parent;
+    process.env.SystemRoot = parent;
+    await assert.rejects(vault.read(), { code: "unavailable" });
+    assert.equal(verifier.mock.callCount(), 0);
+    assert.equal(helper.mock.callCount(), 0);
+  } finally {
+    process.execPath = original;
+    if (SystemRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = SystemRoot;
+    if (NVM_SYMLINK === undefined) delete process.env.NVM_SYMLINK;
+    else process.env.NVM_SYMLINK = NVM_SYMLINK;
+    childProcess.execFile = execFile;
+    helper.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test("security-regression: a compiled host never receives a vault job when Node is missing or untrusted", { skip: !windows }, async (t) => {
   const { parent, vault } = await fixture(t);

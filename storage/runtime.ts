@@ -19,22 +19,27 @@ if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch '^CN=OpenJS
 if ([Diagnostics.FileVersionInfo]::GetVersionInfo($node).ProductName -ne 'Node.js') { exit 1 }
 [Console]::Write('verified')`;
 
-export async function storageRuntime(signal?: AbortSignal): Promise<string> {
+export async function storageRuntime(signal?: AbortSignal): Promise<{ executable: string; systemRoot: string }> {
   checkCancellation(signal);
   if (process.platform !== 'win32' || process.arch !== 'x64') throw new StorageError("unavailable");
-  if (basename(process.execPath).toLowerCase() === "node.exe" && !process.versions.bun) return process.execPath;
+  const root = "C:\\Windows";
+  if (basename(process.execPath).toLowerCase() === "node.exe" && !process.versions.bun) {
+    return { executable: process.execPath, systemRoot: process.env.SystemRoot ?? root };
+  }
+  // In a compiled host the environment may veto this fixed location, never select it.
+  if (process.env.SystemRoot?.toLowerCase() !== root.toLowerCase()) throw new StorageError("unavailable");
   try {
-    const root = process.env.SystemRoot ?? "C:\\Windows";
+    const shell = join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    if (realpathSync.native(shell).toLowerCase() !== shell.toLowerCase()) throw new StorageError("unavailable");
     const location = process.env.NVM_SYMLINK || join(process.env.ProgramFiles ?? "C:\\Program Files", "nodejs");
     if (!/^[a-z]:\\/i.test(location)) throw new StorageError("unavailable");
     const node = realpathSync.native(join(location, "node.exe"));
     if (!/^[a-z]:\\/i.test(node) || basename(node).toLowerCase() !== "node.exe") throw new StorageError("unavailable");
-    const shell = join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const result = await promisify(execFile)(shell, ["-NoProfile", "-NonInteractive", "-Command", verify], {
       cwd: dirname(shell), windowsHide: true, signal, timeout: 5000, maxBuffer: 4096,
       env: { SystemRoot: root, PATH: join(root, "System32"), GO_NODE_CANDIDATE: node },
     });
-    if (result.stdout === "verified") return node;
+    if (result.stdout === "verified") return { executable: node, systemRoot: root };
   } catch {
     checkCancellation(signal);
   }
